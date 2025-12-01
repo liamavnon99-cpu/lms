@@ -1,0 +1,548 @@
+"""
+lms_model.py
+
+Dynamic programming engine for a 'Last Man Standing' football game.
+
+Core features (Base, System 1):
+- Uses per-team, per-week win probabilities p[i][w] (e.g. from Pinnacle/Betfair).
+- Strategy B: maximise expected number of weeks you survive.
+- Strategy A: maximise probability of surviving to a dynamic horizon H*,
+  where H* is derived from B's expected survival length.
+
+Key modelling choice:
+- Weeks are indexed RELATIVELY from "now":
+    week 1  = THIS week (the week you're about to pick for)
+    week 2  = next week
+    ...
+    week W_max = last future week you have Pinnacle odds for
+
+Planned extensions:
+- Addition A: other players & strategic interaction (win probability).
+- Addition B: improved probability models (xG/ML + odds).
+- Addition C: maximise expected monetary returns.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+
+# -----------------------------
+# Premier League team list (example 2025-26 season)
+# -----------------------------
+
+PREMIER_LEAGUE_TEAMS_2025_26: List[str] = [
+    "Arsenal",
+    "Aston Villa",
+    "Bournemouth",
+    "Brentford",
+    "Brighton & Hove Albion",
+    "Burnley",
+    "Chelsea",
+    "Crystal Palace",
+    "Everton",
+    "Fulham",
+    "Leeds United",
+    "Liverpool",
+    "Manchester City",
+    "Manchester United",
+    "Newcastle United",
+    "Nottingham Forest",
+    "Sunderland",
+    "Tottenham Hotspur",
+    "West Ham United",
+    "Wolverhampton Wanderers",
+]
+
+
+# -----------------------------
+# Data structures
+# -----------------------------
+
+@dataclass
+class LMSConfig:
+    """
+    Configuration for the LMS model.
+
+    Attributes:
+        W_max: number of FUTURE weeks (including this week) you have odds for.
+               The DP will consider weeks 1..W_max, where week 1 = "this week".
+        team_id_to_name: optional mapping from team id (int) to human-readable name (str).
+    """
+    W_max: int
+    team_id_to_name: Optional[Dict[int, str]] = None
+
+
+@dataclass
+class StrategyResult:
+    """
+    Result for a single strategy (A or B) at the current decision point.
+    """
+    team_id: Optional[int]
+    team_name: Optional[str]
+    # For B: expected additional weeks; for A this may be None or used later.
+    expected_additional_weeks: Optional[float] = None
+    # Probability of surviving this week with this strategy's recommended team.
+    p_survive_this_week: float = 0.0
+    # For A: horizon and probability of reaching that horizon.
+    H_star: Optional[int] = None
+    p_survive_to_H_star: Optional[float] = None
+
+
+@dataclass
+class Suggestion:
+    """
+    Combined suggestion at a decision point: both B and A strategies.
+    """
+    B_strategy: StrategyResult
+    A_strategy: StrategyResult
+    # For transparency, also expose H_star used by A.
+    H_star: int
+    expected_additional_weeks_B: float
+
+
+# -----------------------------
+# Core LMS model
+# -----------------------------
+
+class LMSModel:
+    """
+    Last Man Standing model using dynamic programming.
+
+    p[i][w] = probability team i wins in week w.
+    - Teams are indexed 0..T-1
+    - Weeks are indexed 1..W_max (0th column can be unused)
+    """
+
+    def __init__(
+        self,
+        p: List[List[float]],
+        config: LMSConfig,
+    ) -> None:
+        """
+        Args:
+            p: 2D list of shape [T][W_max + 1], where p[i][w] in [0,1] is win probability.
+               p[i][w] = 0.0 or <=0 for weeks when team i does not play.
+            config: LMSConfig object with W_max and optional team_id_to_name.
+        """
+        self.p = p
+        self.T = len(p)
+        self.W_max = config.W_max
+        self.team_id_to_name = config.team_id_to_name or {}
+
+        # Internal memoisation cache for DP B
+        # Keys: (week, mask) -> (value, best_team_id)
+        self._memo_B: Dict[Tuple[int, int], Tuple[float, Optional[int]]] = {}
+
+    # -------------
+    # Helper methods
+    # -------------
+
+    @property
+    def ALL_TEAMS_MASK(self) -> int:
+        """Bitmask with all teams available."""
+        return (1 << self.T) - 1
+
+    def teams_to_mask(self, used_teams: List[int]) -> int:
+        """
+        Given a list of used team ids, return a bitmask of remaining (available) teams.
+        """
+        mask = self.ALL_TEAMS_MASK
+        for i in used_teams:
+            if 0 <= i < self.T:
+                mask &= ~(1 << i)
+        return mask
+
+    def mask_to_teams(self, mask: int) -> List[int]:
+        """Convert a bitmask of available teams to a list of team ids."""
+        return [i for i in range(self.T) if (mask & (1 << i)) != 0]
+
+    def available_teams_in_week(self, mask: int, week: int) -> List[int]:
+        """
+        Return teams that are:
+        - still available according to mask, and
+        - have a match in this week (p[i][week] > 0).
+        """
+        teams: List[int] = []
+        for i in range(self.T):
+            if (mask & (1 << i)) != 0 and week <= self.W_max and self.p[i][week] > 0.0:
+                teams.append(i)
+        return teams
+
+    # -------------
+    # DP for B: maximise expected survival weeks
+    # -------------
+
+    def solve_B(self, week: int, mask: int) -> Tuple[float, Optional[int]]:
+        """
+        Dynamic program for Strategy B.
+
+        V_B(week, mask) = max expected additional weeks survived
+                          from this state under optimal play.
+
+        Returns:
+            (value, best_team_id)
+        """
+        key = (week, mask)
+        if key in self._memo_B:
+            return self._memo_B[key]
+
+        # Terminal condition: past last week -> no more weeks to survive.
+        if week > self.W_max:
+            self._memo_B[key] = (0.0, None)
+            return self._memo_B[key]
+
+        actions = self.available_teams_in_week(mask, week)
+        if not actions:
+            # Can't pick any team this week; you effectively die now.
+            self._memo_B[key] = (0.0, None)
+            return self._memo_B[key]
+
+        best_value = 0.0
+        best_team: Optional[int] = None
+
+        for i in actions:
+            p_win = self.p[i][week]
+            next_mask = mask & ~(1 << i)
+            future_value, _ = self.solve_B(week + 1, next_mask)
+            value = p_win * (1.0 + future_value)
+            if value > best_value:
+                best_value = value
+                best_team = i
+
+        self._memo_B[key] = (best_value, best_team)
+        return best_value, best_team
+
+    # -------------
+    # Derive H* from B
+    # -------------
+
+    def compute_H_star(
+        self,
+        current_week: int,
+        current_mask: int,
+        delta: int = 1,
+    ) -> Tuple[int, float]:
+        """
+        Compute dynamic horizon H* from the B-optimal expected survival length.
+
+        H_tilde = (current_week - 1) + E[additional weeks | B]
+        H* = min(W_max, ceil(H_tilde) + delta)
+
+        Args:
+            current_week: current week index (1-based, relative; usually 1).
+            current_mask: bitmask of remaining teams.
+            delta: buffer added after ceiling the expected last week.
+
+        Returns:
+            (H_star, expected_additional_weeks)
+        """
+        import math
+
+        expected_additional_weeks, _ = self.solve_B(current_week, current_mask)
+        H_tilde = (current_week - 1) + expected_additional_weeks
+        H_star = min(self.W_max, math.ceil(H_tilde) + max(delta, 0))
+
+        return H_star, expected_additional_weeks
+
+    # -------------
+    # DP for A: maximise probability of surviving to H*
+    # -------------
+
+    def _make_solve_A(self, H_star: int):
+        """
+        Factory that returns a DP function solve_A specific to a given H_star.
+
+        solve_A(week, mask) -> (probability, best_team_id)
+        where probability = probability of surviving to at least week H_star.
+        """
+        memo_A: Dict[Tuple[int, int], Tuple[float, Optional[int]]] = {}
+
+        def solve_A(week: int, mask: int) -> Tuple[float, Optional[int]]:
+            key = (week, mask)
+            if key in memo_A:
+                return memo_A[key]
+
+            # If we've already passed H_star, we've achieved the goal.
+            if week > H_star:
+                memo_A[key] = (1.0, None)
+                return memo_A[key]
+
+            actions = self.available_teams_in_week(mask, week)
+            if not actions:
+                # Can't pick any team before hitting H_star -> fail.
+                memo_A[key] = (0.0, None)
+                return memo_A[key]
+
+            best_value = 0.0
+            best_team: Optional[int] = None
+
+            for i in actions:
+                p_win = self.p[i][week]
+                next_mask = mask & ~(1 << i)
+                future_value, _ = solve_A(week + 1, next_mask)
+                value = p_win * future_value
+                if value > best_value:
+                    best_value = value
+                    best_team = i
+
+            memo_A[key] = (best_value, best_team)
+            return memo_A[key]
+
+        return solve_A
+
+    # -------------
+    # Main public interface: suggest picks
+    # -------------
+
+    def suggest_picks(
+        self,
+        current_week: int,
+        used_teams: List[int],
+        delta: int = 1,
+    ) -> Suggestion:
+        """
+        Suggests both Strategy B and Strategy A picks for the current week.
+
+        Strategy B:
+            - Maximises expected additional survival weeks.
+        Strategy A:
+            - Computes H* from B's expected survival.
+            - Maximises probability of surviving to at least H*.
+
+        Args:
+            current_week: current week index (1-based, relative; use 1 for 'this week').
+            used_teams: list of team ids already used by this player.
+            delta: buffer added to H* after ceiling expected last week.
+
+        Returns:
+            Suggestion object with B_strategy and A_strategy details.
+        """
+        # Build mask of remaining teams.
+        current_mask = self.teams_to_mask(used_teams)
+
+        # ----- Strategy B -----
+        expected_additional_weeks_B, best_team_B = self.solve_B(
+            current_week, current_mask
+        )
+        if best_team_B is not None and current_week <= self.W_max:
+            p_survive_this_week_B = self.p[best_team_B][current_week]
+        else:
+            p_survive_this_week_B = 0.0
+
+        B_result = StrategyResult(
+            team_id=best_team_B,
+            team_name=self.team_id_to_name.get(best_team_B) if best_team_B is not None else None,
+            expected_additional_weeks=expected_additional_weeks_B,
+            p_survive_this_week=p_survive_this_week_B,
+        )
+
+        # ----- Derive H* from B -----
+        H_star, _ = self.compute_H_star(current_week, current_mask, delta=delta)
+
+        # ----- Strategy A -----
+        solve_A = self._make_solve_A(H_star)
+        prob_to_H_star, best_team_A = solve_A(current_week, current_mask)
+
+        if best_team_A is not None and current_week <= self.W_max:
+            p_survive_this_week_A = self.p[best_team_A][current_week]
+        else:
+            p_survive_this_week_A = 0.0
+
+        A_result = StrategyResult(
+            team_id=best_team_A,
+            team_name=self.team_id_to_name.get(best_team_A) if best_team_A is not None else None,
+            expected_additional_weeks=None,  # could be filled later if we evaluate under A-policy
+            p_survive_this_week=p_survive_this_week_A,
+            H_star=H_star,
+            p_survive_to_H_star=prob_to_H_star,
+        )
+
+        return Suggestion(
+            B_strategy=B_result,
+            A_strategy=A_result,
+            H_star=H_star,
+            expected_additional_weeks_B=expected_additional_weeks_B,
+        )
+
+
+# -----------------------------
+# Helper for odds -> probabilities
+# -----------------------------
+
+def odds_to_probabilities(odds: List[float]) -> List[float]:
+    """
+    Convert decimal odds for all outcomes of a match into margin-corrected probabilities.
+
+    Example:
+        odds = [1.781, 3.950, 4.330]  # win, draw, lose (from the team's POV)
+        -> approx [0.54, 0.24, 0.22]
+
+    Note: this assumes all odds correspond to mutually exclusive, exhaustive outcomes.
+    """
+    if not odds:
+        return []
+
+    # Raw implied probabilities
+    implied = [1.0 / o for o in odds]
+    overround = sum(implied)
+    if overround <= 0:
+        return [0.0 for _ in odds]
+
+    # Normalise to sum to 1
+    return [x / overround for x in implied]
+
+
+# -----------------------------
+# Simple command-line UI (Pinnacle odds, team-based)
+# -----------------------------
+
+def run_cli():
+    """
+    Simple command-line UI to:
+    - show Premier League teams (2025-26),
+    - enter number of FUTURE weeks you have Pinnacle odds for (including THIS week),
+    - enter teams already used,
+    - for each remaining team and each future week, enter Pinnacle decimal odds
+      (win,draw,lose) or leave blank if they don't play that week,
+    - automatically convert to win probabilities for remaining teams,
+    - and get A/B strategy suggestions for THIS week (week 1 in the model).
+    """
+    import sys
+
+    print("=== Last Man Standing Helper (Demo CLI) ===")
+    print("Premier League 2025-26 teams:")
+    for idx, name in enumerate(PREMIER_LEAGUE_TEAMS_2025_26):
+        print(f"{idx:2d}: {name}")
+    print()
+
+    # ---- Get basic inputs ----
+    try:
+        W_max = int(input(
+            "Enter NUMBER OF FUTURE WEEKS you have Pinnacle odds for (including THIS week, e.g. 10 or 38): "
+        ).strip())
+    except ValueError:
+        print("Invalid number. Exiting.")
+        sys.exit(1)
+
+    # In the model, week 1 = this week.
+    current_week = 1
+
+    used_input = input(
+        "Enter names of teams you have ALREADY used, comma-separated (or blank if none): "
+    ).strip()
+    used_teams: List[int] = []
+    name_to_id_full = {name: i for i, name in enumerate(PREMIER_LEAGUE_TEAMS_2025_26)}
+    if used_input:
+        used_names = [s.strip() for s in used_input.split(",") if s.strip()]
+        for name in used_names:
+            if name not in name_to_id_full:
+                print(f"Warning: '{name}' not recognised, ignoring.")
+            else:
+                used_teams.append(name_to_id_full[name])
+
+    used_set = set(used_teams)
+
+    # ---- Build probability matrix p[i][w] ----
+    T = len(PREMIER_LEAGUE_TEAMS_2025_26)
+    p = [[0.0] * (W_max + 1) for _ in range(T)]
+
+    print("\nNow we'll enter Pinnacle decimal odds by TEAM and WEEK (relative).")
+    print("Week 1 = THIS week, Week 2 = next week, etc., up to Week W_max.")
+    print("For each remaining (unused) team and each week, enter:")
+    print("  win_odds,draw_odds,lose_odds (e.g. 1.781,3.950,4.330)")
+    print("Leave blank if that team does NOT have a match in that week.")
+    print("We'll convert these into margin-corrected WIN probabilities automatically.\n")
+    print("Tip: For first experiments, choose a small W_max (e.g. 3–5).")
+
+    for w in range(1, W_max + 1):
+        print(f"\n=== Week {w} (relative from now) ===")
+        use_week = input("Enter odds for this week? (y/n, default y): ").strip().lower()
+        if use_week and use_week[0] == "n":
+            continue
+
+        for team_id, team_name in enumerate(PREMIER_LEAGUE_TEAMS_2025_26):
+            if team_id in used_set:
+                # Already used; we don't need their future odds for this single-player DP.
+                continue
+
+            prompt = (
+                f"  Pinnacle odds for {team_name} in week {w} "
+                "(win,draw,lose) e.g. 1.781,3.950,4.330 "
+                "(blank if no match): "
+            )
+            odds_str = input(prompt).strip()
+            if not odds_str:
+                continue
+
+            try:
+                parts = [s.strip() for s in odds_str.split(",") if s.strip()]
+                if len(parts) != 3:
+                    raise ValueError
+                odds = [float(x) for x in parts]
+            except ValueError:
+                print("    Invalid odds format, skipping this team for this week.")
+                continue
+
+            probs = odds_to_probabilities(odds)
+            # probs[0] is the team's win probability (margin-corrected)
+            p[team_id][w] = probs[0]
+            print(
+                f"    -> P({team_name} win) = {probs[0]:.3f}, "
+                f"P(draw) = {probs[1]:.3f}, P(lose) = {probs[2]:.3f}"
+            )
+
+    # ---- Create model & config ----
+    team_id_to_name = {i: n for i, n in enumerate(PREMIER_LEAGUE_TEAMS_2025_26)}
+    config = LMSConfig(W_max=W_max, team_id_to_name=team_id_to_name)
+    model = LMSModel(p=p, config=config)
+
+    # ---- Get suggestion ----
+    try:
+        delta_input = input("Delta for H* horizon buffer (default 1): ").strip()
+        delta = int(delta_input) if delta_input else 1
+    except ValueError:
+        delta = 1
+
+    suggestion = model.suggest_picks(
+        current_week=current_week,
+        used_teams=used_teams,
+        delta=delta,
+    )
+
+    # ---- Print results ----
+    print("\n=== Strategy Suggestions (for THIS week) ===")
+
+    B = suggestion.B_strategy
+    print("\nStrategy B (max expected survival):")
+    if B.team_id is None:
+        print("  No valid team to pick (no available fixtures).")
+    else:
+        print(f"  Recommended team: {B.team_name} (id={B.team_id})")
+        print(f"  Expected additional weeks survived (B): {B.expected_additional_weeks:.3f}")
+        print(f"  Probability of surviving THIS week with B: {B.p_survive_this_week:.3f}")
+
+    A = suggestion.A_strategy
+    print("\nStrategy A (max chance to reach H*):")
+    print(f"  H* (target horizon, relative week index): {suggestion.H_star}")
+    if A.team_id is None:
+        print("  No valid team to pick (no available fixtures).")
+        print(f"  Probability of surviving to H*: {A.p_survive_to_H_star or 0.0:.3f}")
+    else:
+        print(f"  Recommended team: {A.team_name} (id={A.team_id})")
+        print(f"  Probability of surviving to H* with A: {A.p_survive_to_H_star:.3f}")
+        print(f"  Probability of surviving THIS week with A: {A.p_survive_this_week:.3f}")
+
+    print("\n(You can choose between B and A depending on whether you care more about:")
+    print("  - expected survival length (B), or")
+    print("  - probability of reaching the likely endgame horizon H* (A).)")
+    print("\nDone.")
+
+
+# -----------------------------
+# Main entry point
+# -----------------------------
+
+if __name__ == "__main__":
+    run_cli()
