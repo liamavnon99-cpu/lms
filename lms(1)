@@ -126,6 +126,22 @@ class LMSModel:
                p[i][w] = 0.0 or <=0 for weeks when team i does not play.
             config: LMSConfig object with W_max and optional team_id_to_name.
         """
+        if config.W_max < 1:
+            raise ValueError("W_max must be at least 1")
+
+        expected_len = config.W_max + 1
+        for team_idx, row in enumerate(p):
+            if len(row) <= config.W_max:
+                raise ValueError(
+                    "Each probability row must have entries for weeks 0..W_max"
+                )
+
+            for week_idx, prob in enumerate(row[: expected_len]):
+                if prob < 0 or prob > 1:
+                    raise ValueError(
+                        f"Probability for team {team_idx} week {week_idx} must be in [0, 1]"
+                    )
+
         self.p = p
         self.T = len(p)
         self.W_max = config.W_max
@@ -166,7 +182,12 @@ class LMSModel:
         """
         teams: List[int] = []
         for i in range(self.T):
-            if (mask & (1 << i)) != 0 and week <= self.W_max and self.p[i][week] > 0.0:
+            if (
+                (mask & (1 << i)) != 0
+                and week <= self.W_max
+                and week < len(self.p[i])
+                and self.p[i][week] > 0.0
+            ):
                 teams.append(i)
         return teams
 
@@ -222,19 +243,19 @@ class LMSModel:
         self,
         current_week: int,
         current_mask: int,
-        delta: int = 1,
     ) -> Tuple[int, float]:
         """
-        Compute dynamic horizon H* from the B-optimal expected survival length.
+        Compute dynamic horizon H* from the **Strategy B** expected survival length.
 
-        H_tilde = (current_week - 1) + E[additional weeks | B]
-        H* = min(W_max, ceil(H_tilde) + delta)
+        - Expectation is taken under optimal Strategy B play, starting from the
+          current state (current_week, remaining-team mask) and using the win
+          probabilities supplied in `p` for the still-available teams.
+        - H_tilde = (current_week - 1) + E[additional weeks | B]
+        - H* = min(W_max, ceil(H_tilde))
 
         Args:
             current_week: current week index (1-based, relative; usually 1).
             current_mask: bitmask of remaining teams.
-            delta: buffer added after ceiling the expected last week.
-
         Returns:
             (H_star, expected_additional_weeks)
         """
@@ -242,7 +263,7 @@ class LMSModel:
 
         expected_additional_weeks, _ = self.solve_B(current_week, current_mask)
         H_tilde = (current_week - 1) + expected_additional_weeks
-        H_star = min(self.W_max, math.ceil(H_tilde) + max(delta, 0))
+        H_star = min(self.W_max, math.ceil(H_tilde))
 
         return H_star, expected_additional_weeks
 
@@ -300,7 +321,6 @@ class LMSModel:
         self,
         current_week: int,
         used_teams: List[int],
-        delta: int = 1,
     ) -> Suggestion:
         """
         Suggests both Strategy B and Strategy A picks for the current week.
@@ -314,7 +334,6 @@ class LMSModel:
         Args:
             current_week: current week index (1-based, relative; use 1 for 'this week').
             used_teams: list of team ids already used by this player.
-            delta: buffer added to H* after ceiling expected last week.
 
         Returns:
             Suggestion object with B_strategy and A_strategy details.
@@ -339,7 +358,7 @@ class LMSModel:
         )
 
         # ----- Derive H* from B -----
-        H_star, _ = self.compute_H_star(current_week, current_mask, delta=delta)
+        H_star, _ = self.compute_H_star(current_week, current_mask)
 
         # ----- Strategy A -----
         solve_A = self._make_solve_A(H_star)
@@ -383,6 +402,8 @@ def odds_to_probabilities(odds: List[float]) -> List[float]:
     """
     if not odds:
         return []
+    if any(o <= 0 for o in odds):
+        return [0.0 for _ in odds]
 
     # Raw implied probabilities
     implied = [1.0 / o for o in odds]
@@ -499,16 +520,9 @@ def run_cli():
     model = LMSModel(p=p, config=config)
 
     # ---- Get suggestion ----
-    try:
-        delta_input = input("Delta for H* horizon buffer (default 1): ").strip()
-        delta = int(delta_input) if delta_input else 1
-    except ValueError:
-        delta = 1
-
     suggestion = model.suggest_picks(
         current_week=current_week,
         used_teams=used_teams,
-        delta=delta,
     )
 
     # ---- Print results ----
